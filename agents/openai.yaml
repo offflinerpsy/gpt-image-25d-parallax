@@ -1,0 +1,4 @@
+interface:
+  display_name: "GPT Image 2.5D Parallax"
+  short_description: "Animate a still photo with layered camera parallax"
+  default_prompt: "Use $gpt-image-25d-parallax to animate this still image as a 60 fps 2.5D video."

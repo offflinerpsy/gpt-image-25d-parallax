@@ -1,115 +1,32 @@
 ---
-name: banana3-25d-parallax
-description: >-
-  End-to-end 2.5D parallax video production workflow from a single flat image
-  using Antigravity's built-in Nano Banana 3 (`image-generator`) with
-  rate-limit-safe batched concurrency (max 3 concurrent calls). Creates an
-  isolated `YYYYMMDD_HHMMSS` working directory per task, dynamically analyzes
-  visual depth planes (3-6 layers) and VFX pitfalls, saves full layer prompts
-  (`prompts.md` and `prompts.json`), splits layers in batches of up to 3 as
-  native 4-channel RGBA PNGs, verifies alignment/alpha channels, and renders a
-  60fps true-perspective 2.5D MP4 video with custom micro-motion and atmospheric
-  FX. Use whenever the user sends an image and asks to analyze how to split
-  layers, decompose with Nano Banana 3, or turn one flat image into a 2.5D
-  parallax video.
+name: gpt-image-25d-parallax
+description: Animate a still photo or illustration into a short 60 fps 2.5D parallax video with GPT Image mattes, source-textured depth layers and a deterministic camera. Use for portraits, artwork, looping hero backgrounds, reels and layered parallax requests.
 ---
 
-# Banana 3 → 2.5D Parallax Video Skill
+# GPT Image 2.5D Parallax
 
-Turn ONE flat illustration or photo into a studio-grade, zero-AI-morphing **60fps 2.5D parallax MP4** using parallel native RGBA layer decomposition via Antigravity's built-in `image-generator` (`gemini-nano-banana-3`).
+Use a fresh job directory. Resolve scripts relative to this skill. Check for Python 3.10+, Pillow, NumPy, OpenCV and FFmpeg with libx264. Normalize the source orientation once. Keep the original dimensions, crop and aspect ratio. Work from an opaque source. Choose the subject and a restrained lateral camera move that suits the image.
 
-Every run gets its own timestamped directory named **`YYYYMMDD_HHMMSS`** (e.g. `20261209_235512`), preserves all generated prompts, verifies every RGBA alpha channel, and renders a verified 60fps seamless-loop MP4.
+1. Inspect the image. For a portrait, keep the whole person and anything they wear on the same plane. Keep a couple together if their faces or hands overlap. Start with two planes. Add another only for a distinct foreground object with a meaningful gap in depth.
+2. Use the host's GPT Image **edit** capability on the source twice. Request the outputs separately, in PNG, on the full source canvas. Inspect the source before editing. Export image bytes or use returned asset files. When only a chat preview is available, request the two PNG files or use the API route below.
+   - **Matte:** Trace [subject] as a solid white silhouette on opaque black. Exact registration with the reference. Retain hair, glasses, clothing and fine edges. Fill internal details in white. Preserve full framing and exclude the background. Save as matte.png. An aligned RGBA cutout with genuine transparency is also accepted.
+   - **Clean plate:** Remove [subject] and reconstruct only what was hidden. Continue walls, floor, flag, trees or architecture with matching light and perspective. Keep the rest and the framing fixed. Save as plate.png.
+   - Keep the source and both accepted edits for reuse. For another depth plane, repeat the two edits on the previous clean plate, working front to back. Never generate successive video frames with the image model.
+3. Inspect each matte over the original and the clean plate at full size. Check fine edges, missed details, aspect ratio and ghost outlines. If the model added padding or moved the subject, correct the registration or regenerate just that asset. Never stretch mismatched framing. For transparent fabric, flying hair and reflections, reduce travel and inspect both extremes.
+4. Build the scene using the source, matte and clean plate. The script takes foreground RGB from the source; background replacements are limited to the removed silhouette and its edge. Additional cuts use textures from the preceding composite plate.
+   ```sh
+   python <skill>/scripts/build_scene.py --source source.png --cut matte.png plate.png --out scene --duration 4 --travel 0.035
+   python <skill>/scripts/render_25d_parallax.py --config scene/scene_config.json
+   ```
+   Append another `--cut MATTE PLATE` for each extra plane in nearest-to-farthest order. Use a fresh scene directory when changing inputs. Use `--long-edge 960` for a preview. Render at the source aspect ratio and at most the source resolution. To change camera or timing, edit the saved JSON and reuse the layers.
+5. Compare scene/qa/neutral.png with the source and inspect scene/qa/qa_video_keyframes.png. Check both extremes. Verify decoded frame count, rate, dimensions and duration with ffprobe. Deliver scene/output/parallax_25d_60fps.mp4. Describe actual defects or unverified stages. Background behind a subject is estimated. Geometry-based motion is repeatable with saved layers. H.264 compression and perspective resampling change displayed pixel values.
 
-## Directory Convention
+## Optional Image API
 
-Default task root (override with `--base-dir` if the user specifies another directory):
-`./25d-tasks/YYYYMMDD_HHMMSS/`
-
-```text
-YYYYMMDD_HHMMSS/
-├── original_raw.<ext>        # Exact user-supplied source image
-├── original_clean.png        # Auto-cropped borderless artwork (used for splitting)
-├── prompts.md                # Saved depth analysis + One-Shot & Per-Layer English prompts
-├── prompts.json              # Machine-readable prompt & layer specification
-├── scene_config.json         # Z-depths, painter order, micro-motion, camera & FX config
-├── layers/                   # L1.png .. LN.png (L1 opaque plate; L2..LN native RGBA PNGs)
-├── qa/                       # qa_layers_composite.png & qa_video_keyframes.png
-└── output/                   # parallax_25d_60fps.mp4
+For an explicitly authorized API run, use an existing OPENAI_API_KEY. The two edits are billable and can also be performed in a host with built-in GPT Image. The CLI keeps a per-job cache for resuming.
+```sh
+python <skill>/scripts/prepare_gpt.py photo.jpg --subject "the couple" --out inputs
 ```
+Use inputs/source.png, inputs/matte.png and inputs/plate.png with the build command. Use --model to select another Image API model that supports edits and the requested custom canvas. Retain the default when uncertain.
 
-## Workflow
-
-*(Below, `<SKILL_DIR>` refers to the folder containing this `SKILL.md`.)*
-
-### Step 1 — Initialize Timestamped Workspace & Inspect Image
-Run [init_task.py](./scripts/init_task.py) on the user's uploaded image:
-
-```bash
-python "<SKILL_DIR>/scripts/init_task.py" --image "<path-to-uploaded-image>" --base-dir "./25d-tasks"
-```
-
-This prints JSON containing `task_dir`, `clean_image`, `cropped_size`, and `aspect_ratio` (`9:16`, `16:9`, `3:4`, `4:3`, `2:3`, `3:2`, or `1:1`).
-- Always inspect the uploaded image visually and check if `init_task.py` detected and trimmed a solid outer frame/border.
-
-### Step 2 — Dynamic Depth Analysis & Prompt Saving (Mandatory!)
-Read [prompting-and-depth-guide.md](./references/prompting-and-depth-guide.md) when planning complex scenes (water reflections, static painted rain, watermarks, overlapping cutout notches).
-
-1. **Inspect the image first and decide the optimal layer count dynamically (typically 3 to 6 layers — NEVER hardcode 5 layers!)**:
-   - Let the artwork's real spatial planes dictate `N`:
-     - **3 layers**: clean minimal scenes / portraits with background + hero subject + subtle foreground frame or floating elements.
-     - **4 layers**: classic far horizon + midground environment + hero subject + near framing prop.
-     - **5–6 layers**: rich multi-plane landscapes with independent living micro-elements (fairies, seagulls, soot sprites, butterflies, wind-chimes, overhanging foliage + bottom wildflowers).
-   - Never artificially split one flat surface just to pad layer count, and never merge two elements that sit at very different Z-depths.
-   - **L1 (Opaque Background Plate)**: Far sky/forest/sea/walls with ALL foreground subjects, props, watermarks, and distracting subject reflections removed and seamlessly inpainted.
-   - **L2..LN (Native RGBA Transparent PNGs)**: Each distinct physical depth plane ordered cleanly from far to near.
-2. **Always save BOTH files inside `task_dir` BEFORE calling `image-generator`:**
-   - `prompts.md`: Clear depth breakdown table + copy-paste-ready **One-Shot Multi-Layer Web Prompt** + **Per-Layer Individual Prompts** (so the user can reuse or run them on Gemini Web / AI Studio anytime).
-   - `prompts.json`: Structured list of layers with `id`, `name`, `role`, `z`, `prompt`.
-
-### Step 3 — Rate-Limited Parallel Layer Extraction with Nano Banana 3 (Max 3 Concurrent)
-Antigravity's built-in `image-generator` (`gemini-nano-banana-3`) outputs **1 file per call**, and automatically writes a **true 4-channel RGBA `.png`** whenever transparency is produced.
-
-**STRICT CONCURRENCY CAP — MAX 3 CONCURRENT CALLS:**
-- **NEVER run more than 3 `invoke_subagent` (`TypeName: "image-generator"`) calls simultaneously**, to avoid triggering API rate limits or risk-control throttling.
-- Split all planned layers into sequential batches of **at most 3 layers**, and **wait for the current batch to finish completely** before launching the next batch:
-  - 3 layers → Batch 1: `L1, L2, L3`
-  - 4 layers → Batch 1: `L1, L2, L3` → *(wait for all 3 to complete)* → Batch 2: `L4`
-  - 5 layers → Batch 1: `L1, L2, L3` → *(wait for all 3 to complete)* → Batch 2: `L4, L5`
-  - 6 layers → Batch 1: `L1, L2, L3` → *(wait for all 3 to complete)* → Batch 2: `L4, L5, L6`
-- Pass `clean_image` as the reference image and the exact `aspect_ratio` reported by `init_task.py`.
-- **CRITICAL RULE — NEVER mention green screen (`#00FF00`) or solid-color fallback in the prompt!** Request strictly:
-  `Output a PNG with a 100% true transparent alpha background (no solid color fill, no white background, no black background, no checkerboard pattern).`
-- Enforce pixel-locked alignment: `Preserve exact original framing, perspective, lighting, brushwork, and exact pixel coordinates—do not crop, zoom, pan, add borders, or shift any element.`
-- **Quota / Capacity Handling (Fail-Fast)**: If any subagent returns `HTTP 429 RESOURCE_EXHAUSTED` or `HTTP 503 UNAVAILABLE`, **immediately stop launching remaining batches** and do **not** retry in a loop. Save whatever layers succeeded into `layers/`, report the exact quota status clearly, and point the user to `<task_dir>/prompts.md` and `<task_dir>/layers/` so they can split remaining layers on the web and drop them into `layers/` to resume seamlessly.
-
-### Step 4 — Collect, Verify Alpha Channels & Visual QA
-Once all layers are available, copy them into `<task_dir>/layers/` (`L1.png`, `L2.png`, ...) and run [verify_layers.py](./scripts/verify_layers.py):
-
-```bash
-python "<SKILL_DIR>/scripts/verify_layers.py" --task-dir "<task_dir>"
-```
-
-1. Confirm `L2..LN` have genuine `RGBA` mode with `alpha == 0` transparency.
-2. Visually inspect `<task_dir>/qa/qa_layers_composite.png` to confirm:
-   - The `Re-Composited` panel matches `original_clean.png` with zero misalignment or halos.
-   - Check **painter's order**: if a framing element has a cutout notch carved around the hero subject, place it **behind** the hero in `scene_config.json` so camera parallax never exposes a gap.
-
-### Step 5 — Author `scene_config.json` & Render 60fps 2.5D MP4
-Write `<task_dir>/scene_config.json` configuring:
-- **3D Depth Intensity Preset (`depth_intensity`: `low` / `medium` / `high` — DEFAULT: `high`)**:
-  - **`low`（低 · 克制微动）**：gentle editorial drift (`amp_x: 24`, `amp_y: 8`, `dolly_z: 36`, `yaw_deg: -0.9`, `base_zoom: 1.10`, `L1 blur_sigma: 0.6`). Best for grounded portraits with tight framing.
-  - **`medium`（中 · 平衡电影感）**：classic 2.5D depth (`amp_x: 44`, `amp_y: 14`, `dolly_z: 68`, `yaw_deg: -1.55`, `base_zoom: 1.14`, `L1 blur_sigma: 1.0`).
-  - **`high`（高 · 默认 · 强立体感）**：dramatic stereoscopic parallax (`amp_x: 68`, `amp_y: 22`, `dolly_z: 105`, `yaw_deg: -2.2`, `base_zoom: 1.22`, `L1 blur_sigma: 1.5`). Use `high` by default unless the user specifies `low` or `medium` (always ensure sufficient `base_zoom` so zero black edges ever pull into frame).
-- Output resolution (`1080×1920` for `9:16`, `1080×1620` for `2:3`, `1920×1080` for `16:9`, etc.), `fps: 60`, `duration: 8.0` (seamless loop), `focal_length`.
-- Per-layer `file`, `z` (larger Z = farther, slower parallax), `blur_sigma` (optical DOF on L1 only), and living micro-motion (`bob_x`, `bob_y`, `rot_deg`, `rot_pivot`, `alpha_pulse`).
-- Optional atmospheric FX (`embers`, `fairy_motes`, `stars`, `rain`, or `none`).
-
-Run [render_25d_parallax.py](./scripts/render_25d_parallax.py):
-
-```bash
-python "<SKILL_DIR>/scripts/render_25d_parallax.py" --config "<task_dir>/scene_config.json"
-```
-
-### Step 6 — Visual Keyframe Inspection & Delivery
-1. Visually inspect `<task_dir>/qa/qa_video_keyframes.png` (`0.0s`, `2.0s`, `4.0s`, `6.0s`) to verify crisp 3D depth separation, zero black borders, and smooth micro-motion.
-2. Deliver links to `output/parallax_25d_60fps.mp4`, `prompts.md`, and the QA contact sheets.
+Renderer adapted from maobao-ai/banana3-25d-parallax under the included MIT license.

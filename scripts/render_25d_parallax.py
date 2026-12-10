@@ -7,6 +7,8 @@ import argparse
 import json
 import math
 import subprocess
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import cv2
@@ -61,8 +63,11 @@ def compute_plane_homography(
 
 
 def alpha_blend_over(dst_rgb: np.ndarray, src_rgba: np.ndarray, alpha_mul: float = 1.0) -> None:
-    a = np.clip(src_rgba[..., 3:4] * alpha_mul, 0.0, 1.0)
-    dst_rgb[:] = src_rgba[..., :3] * a + dst_rgb * (1.0 - a)
+    # RGB was premultiplied before resampling. Clamp cubic overshoot at edges.
+    opacity = float(np.clip(alpha_mul, 0.0, 1.0))
+    alpha = np.clip(src_rgba[..., 3:4], 0.0, 1.0)
+    source = np.clip(src_rgba[..., :3], 0.0, alpha)
+    dst_rgb[:] = source * opacity + dst_rgb * (1.0 - alpha * opacity)
 
 
 def create_vignette(w: int, h: int, strength: float) -> np.ndarray:
@@ -143,6 +148,38 @@ def apply_fx(frame: np.ndarray, fx_type: str, particles: list[dict], t: float, t
     return np.clip(frame + layer * 0.42 + glow * 0.82, 0.0, 1.0)
 
 
+@contextmanager
+def encode_mp4(destination: Path, w: int, h: int, fps: int, crf: str, preset: str):
+    """Stream frames with bounded diagnostics and publish only a complete MP4."""
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp, tempfile.TemporaryFile() as log:
+        staged = Path(temp) / "encoded.mp4"
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
+            "-c:v", "libx264", "-preset", preset, "-crf", crf,
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(staged),
+        ]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log) as proc:
+            assert proc.stdin is not None
+            try:
+                yield proc.stdin
+                proc.stdin.close()
+            except BrokenPipeError:
+                try:
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+                if proc.wait() == 0:
+                    raise
+            except BaseException:
+                proc.kill()
+                raise
+            if proc.wait() != 0:
+                log.seek(max(0, log.tell() - 2048))
+                raise RuntimeError("FFmpeg failed: " + log.read().decode("utf-8", errors="replace").strip())
+        staged.replace(destination)
+
+
 def render_from_config(cfg_path: Path) -> None:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     task_dir = cfg_path.parent
@@ -157,6 +194,12 @@ def render_from_config(cfg_path: Path) -> None:
     FPS = int(cfg.get("fps", 60))
     DURATION = float(cfg.get("duration", 8.0))
     N_FRAMES = int(round(FPS * DURATION))
+    if min(W, H) < 2 or W % 2 or H % 2:
+        raise ValueError("H.264 yuv420p needs positive even width and height.")
+    if FPS <= 0 or N_FRAMES < 1:
+        raise ValueError("Duration and FPS must describe at least one frame.")
+    if not cfg.get("layers"):
+        raise ValueError("Provide at least one background layer.")
     F = float(cfg.get("focal_length", 1400.0))
     BASE_ZOOM = float(cfg.get("base_zoom", 1.13))
     VIGNETTE = create_vignette(W, H, float(cfg.get("vignette", 0.16)))
@@ -178,11 +221,22 @@ def render_from_config(cfg_path: Path) -> None:
         p = Path(item["file"])
         if not p.is_absolute():
             p = layers_dir / p
-        im = Image.open(p).convert("RGBA").resize((W, H), Image.LANCZOS)
+        depth = float(item["z"])
+        if not math.isfinite(depth) or depth <= 0:
+            raise ValueError(f"Invalid plane depth for {p}: {depth}")
+        with Image.open(p) as image:
+            im = image.convert("RGBA").resize((W, H), Image.LANCZOS)
         arr = np.asarray(im, dtype=np.float32) / 255.0
         blur = float(item.get("blur_sigma", 0.0))
+        if loaded_layers:
+            arr[..., :3] *= arr[..., 3:4]
         if blur > 0:
-            arr[..., :3] = cv2.GaussianBlur(arr[..., :3], (0, 0), sigmaX=blur)
+            blurred = cv2.GaussianBlur(arr[..., :3], (0, 0), sigmaX=blur)
+            if loaded_layers:
+                # Color blur should preserve the silhouette and ignore invisible RGB.
+                weight = cv2.GaussianBlur(arr[..., 3], (0, 0), sigmaX=blur)[..., None]
+                blurred *= arr[..., 3:4] / np.maximum(weight, 1e-8)
+            arr[..., :3] = blurred
         loaded_layers.append((item, arr))
 
     out_name = cfg.get("output_name", "parallax_25d_60fps.mp4")
@@ -190,62 +244,50 @@ def render_from_config(cfg_path: Path) -> None:
     crf = str(cfg.get("crf", 16))
     preset = str(cfg.get("preset", "medium"))
 
-    cmd = [
-        "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
-        "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-        "-c:v", "libx264", "-preset", preset, "-crf", crf,
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_mp4),
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-
     qa_indices = {0: "0.0s", int(N_FRAMES * 0.25): f"{DURATION*0.25:.1f}s", int(N_FRAMES * 0.5): f"{DURATION*0.5:.1f}s", int(N_FRAMES * 0.75): f"{DURATION*0.75:.1f}s"}
     qa_frames = {}
 
-    for idx in range(N_FRAMES):
-        t = idx / N_FRAMES
-        theta = 2.0 * math.pi * t
+    with encode_mp4(out_mp4, W, H, FPS, crf, preset) as stream:
+        for idx in range(N_FRAMES):
+            t = idx / N_FRAMES
+            theta = 2.0 * math.pi * t
 
-        cam_x = amp_x * math.sin(theta)
-        cam_y = amp_y * math.sin(2.0 * theta)
-        cam_z = dolly_z * (1.0 - math.cos(theta))
-        yaw = math.radians(yaw_deg * math.sin(theta))
-        pitch = math.radians(pitch_deg * math.sin(2.0 * theta))
-        cam_pos = (cam_x, cam_y, cam_z)
+            cam_x = amp_x * math.sin(theta)
+            cam_y = amp_y * math.sin(2.0 * theta)
+            cam_z = dolly_z * (1.0 - math.cos(theta))
+            yaw = math.radians(yaw_deg * math.sin(theta))
+            pitch = math.radians(pitch_deg * math.sin(2.0 * theta))
+            cam_pos = (cam_x, cam_y, cam_z)
 
-        frame = None
-        for li, (meta, arr) in enumerate(loaded_layers):
-            z = float(meta["z"])
-            m = meta.get("motion", {})
-            bx = float(m.get("bob_x", 0.0)) * math.cos(float(m.get("bob_x_freq", 1.0)) * theta + float(m.get("phase", 0.0)))
-            by = float(m.get("bob_y", 0.0)) * math.sin(float(m.get("bob_y_freq", 2.0)) * theta + float(m.get("phase", 0.0)))
-            rdeg = float(m.get("rot_deg", 0.0)) * math.sin(float(m.get("rot_freq", 1.0)) * theta + float(m.get("phase", 0.0)))
-            rp = m.get("rot_pivot", None)
-            pivot = (W * float(rp[0]), H * float(rp[1])) if rp else None
-            a_pulse = float(m.get("alpha_pulse", 0.0))
-            a_mul = (1.0 - a_pulse) + a_pulse * (0.5 + 0.5 * math.sin(float(m.get("pulse_freq", 3.0)) * theta))
+            frame = None
+            for li, (meta, arr) in enumerate(loaded_layers):
+                z = float(meta["z"])
+                m = meta.get("motion", {})
+                bx = float(m.get("bob_x", 0.0)) * math.cos(float(m.get("bob_x_freq", 1.0)) * theta + float(m.get("phase", 0.0)))
+                by = float(m.get("bob_y", 0.0)) * math.sin(float(m.get("bob_y_freq", 2.0)) * theta + float(m.get("phase", 0.0)))
+                rdeg = float(m.get("rot_deg", 0.0)) * math.sin(float(m.get("rot_freq", 1.0)) * theta + float(m.get("phase", 0.0)))
+                rp = m.get("rot_pivot", None)
+                pivot = (W * float(rp[0]), H * float(rp[1])) if rp else None
+                a_pulse = float(m.get("alpha_pulse", 0.0))
+                a_mul = (1.0 - a_pulse) + a_pulse * (0.5 + 0.5 * math.sin(float(m.get("pulse_freq", 3.0)) * theta))
 
-            Hmat = compute_plane_homography(
-                W, H, F, z, cam_pos, yaw, pitch, BASE_ZOOM,
-                extra_offset=(bx, by), extra_rot_deg=rdeg, rot_pivot=pivot,
-            )
-            if li == 0:
-                frame = cv2.warpPerspective(arr[..., :3], Hmat, (W, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-            else:
-                warped = cv2.warpPerspective(arr, Hmat, (W, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
-                alpha_blend_over(frame, warped, alpha_mul=a_mul)
+                Hmat = compute_plane_homography(
+                    W, H, F, z, cam_pos, yaw, pitch, BASE_ZOOM,
+                    extra_offset=(bx, by), extra_rot_deg=rdeg, rot_pivot=pivot,
+                )
+                if li == 0:
+                    frame = cv2.warpPerspective(arr[..., :3], Hmat, (W, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+                else:
+                    warped = cv2.warpPerspective(arr, Hmat, (W, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+                    alpha_blend_over(frame, warped, alpha_mul=a_mul)
 
-        frame = apply_fx(frame, fx_type, particles, t, theta, cam_x, cam_y)
-        frame = np.clip(frame * VIGNETTE, 0.0, 1.0)
-        u8 = (frame * 255.0).astype(np.uint8)
-        proc.stdin.write(u8.tobytes())
+            frame = apply_fx(frame, fx_type, particles, t, theta, cam_x, cam_y)
+            frame = np.clip(frame * VIGNETTE, 0.0, 1.0)
+            u8 = (frame * 255.0).astype(np.uint8)
+            stream.write(u8.tobytes())
 
-        if idx in qa_indices:
-            qa_frames[qa_indices[idx]] = u8.copy()
-
-    proc.stdin.close()
-    err = proc.stderr.read().decode("utf-8", errors="replace")
-    if proc.wait() != 0:
-        raise RuntimeError(f"ffmpeg failed: {err[-600:]}")
+            if idx in qa_indices:
+                qa_frames[qa_indices[idx]] = u8.copy()
 
     # Save 4-frame QA contact sheet
     aspect = W / H

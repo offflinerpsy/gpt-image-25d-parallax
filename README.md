@@ -1,96 +1,34 @@
-# banana3-25d-parallax
+# GPT Image 2.5D Parallax
 
-**简体中文** | [English](README_en.md)
+Turn one photograph or illustration into a looping 60 fps MP4 with GPT Image and a local perspective renderer. Give the agent your image and say **“Make a four-second parallax loop. Keep the faces from the original photo.”**
 
-> **一张静态平面图 → 并行原生 RGBA 拆层 → 60fps 真实 3D 视差短视频（零 AI 变形）**  
-> Turn ONE flat image into a 60fps 2.5D parallax reel using Nano Banana 3 native RGBA layer decomposition.
+GPT Image traces a matte and reconstructs the hidden background. The foreground takes its color from the source photograph. OpenCV projects the saved layers at different depths and FFmpeg encodes the video. Render additional versions from those layers without more image edits. Expect to check the matte around hair, glass and fine edges. The background behind a subject is an estimate.
 
-![2.5D 宣传效果预览](assets/showcase_promo.png)
+[Watch the Grace Hopper example (4 seconds, H.264)](examples/grace-hopper.mp4) · [See the source, matte, clean plate and contour](examples/grace-hopper-layers.jpg)
 
-![5层原生RGBA拆图与回叠校验](assets/showcase_layers.png)
+## Install for a Codex project
 
----
+Run in your project:
+```sh
+git clone https://github.com/offflinerpsy/gpt-image-25d-parallax.git .agents/skills/gpt-image-25d-parallax
+python -m pip install -r .agents/skills/gpt-image-25d-parallax/requirements.txt
+ffmpeg -version
+```
+Use Python 3.10 or newer, FFmpeg with libx264, and ffprobe on PATH. A host with GPT Image editing and filesystem access can run the built-in route without an OpenAI API key. See [SKILL.md](SKILL.md) for prompts, QA and multi-plane preparation.
 
-## 核心功能
+## Run from the repository
 
-* **智能动态分层（3~6 层）**：先分析画面的物理景深与避坑点（外边框、水印、地面倒影、静态雨丝、前景缺口顺序），按画面结构动态决定最优层数，不硬凑层数。
-* **分批并发直出原生真透明 PNG（最多 3 路防风控）**：按**最多 3 路并发**分批调用 Antigravity 内置 `Nano Banana 3`（`image-generator`），前批完成后再启下一批，避免高并发触发限流风控；无需绿幕抠图，直接输出 4 通道原生 RGBA PNG 并自动补全被遮挡背景。
-* **强制留存提示词**：每次任务自动生成 `prompts.md` 与 `prompts.json`（含网页端一键拆层 + 逐层单拆提示词），配额受限时可直接去网页端补齐无缝续跑。
-* **60fps 真实透视投影渲染**：内置基于 `OpenCV` + `FFmpeg` 的 3D 摄像机投影渲染器，支持自定义 Z 轴景深、独立微动（悬浮/摇曳/旋涡缓转）与 3D 氛围特效（萤火、星尘、飘雨），像素 100% 锁定原画不崩坏。
-* **独立时间戳目录管理**：每个任务自动按 `YYYYMMDD_HHMMSS` 建独立目录，素材、提示词、QA 验收图与成片清晰归档。
-
----
-
-## 环境要求
-
-1. **Agent 环境**：[Google Antigravity](https://antigravity.google/)（已内置 `Nano Banana 3` 图像编辑能力，也可搭配支持 Agent Skills 的工具使用）
-2. **Python 3.10+** 及依赖：
-   ```bash
-   pip install -r requirements.txt
-   ```
-   *(依赖：`pillow`、`numpy`、`opencv-python`)*
-3. **FFmpeg**：需安装并加入系统 `PATH`（用于 H.264 60fps MP4 编码）
-
----
-
-## 安装方式
-
-### 方式 1：Antigravity 全局安装（推荐，所有项目生效）
-
-**Windows (PowerShell):**
-```powershell
-git clone https://github.com/maobao-ai/banana3-25d-parallax.git "$env:USERPROFILE\.gemini\config\skills\banana3-25d-parallax"
-pip install -r "$env:USERPROFILE\.gemini\config\skills\banana3-25d-parallax\requirements.txt"
+Bring source.png, a white-on-black subject matte.png and an aligned clean background plate.png. Alternatively prepare them with the optional OpenAI Image API adapter using an authorized OPENAI_API_KEY:
+```sh
+python scripts/prepare_gpt.py photo.jpg --subject "the person in the foreground" --out inputs
+python scripts/build_scene.py --source inputs/source.png --cut inputs/matte.png inputs/plate.png --out scene
+python scripts/render_25d_parallax.py --config scene/scene_config.json
 ```
 
-**macOS / Linux:**
-```bash
-git clone https://github.com/maobao-ai/banana3-25d-parallax.git ~/.gemini/config/skills/banana3-25d-parallax
-pip install -r ~/.gemini/config/skills/banana3-25d-parallax/requirements.txt
-```
+Each extra depth plane gets another matte/plate pair extracted from the previous clean plate; append each pair with another `--cut`, nearest first. The default scene is 4 seconds at 60 fps and preserves the photo aspect ratio. `--travel` controls motion and `--long-edge` caps resolution. The output directory contains the MP4, and the QA directory contains the neutral composite and sampled camera positions. The input preparation directory caches successful API edits. API billing is separate from ChatGPT.
 
-### 方式 2：单项目工作区安装
-```bash
-git clone https://github.com/maobao-ai/banana3-25d-parallax.git .agents/skills/banana3-25d-parallax
-```
+## Example and credits
 
----
+The example uses two built-in GPT Image edits on a 512 × 600 U.S. Navy portrait of Grace Hopper by James S. Davis. The 240 frames were rendered from the resulting fixed layers. [Original photograph and public-domain record](https://commons.wikimedia.org/wiki/File:Grace_Hopper.jpg).
 
-## 使用方法
-
-安装完成后，在 Antigravity 对话框里**直接拖入一张图**，发一句话即可：
-
-```text
-用 banana3-25d-parallax 把这张图做成 2.5D 视频
-```
-
-Agent 会自动执行完整流水线：
-1. 自动创建 `./25d-tasks/YYYYMMDD_HHMMSS/` 并裁去纯色外灰边；
-2. 分析最佳景深分层方案并写入 `prompts.md` / `prompts.json`；
-3. 分批调用 Nano Banana 3（每次最多 3 路并发，其余排队等待）拆出所有原生透明 RGBA 图层；
-4. 自动校验 Alpha 通道并生成回叠对比图 `qa/qa_layers_composite.png`；
-5. 生成 `scene_config.json` 并渲染 `output/parallax_25d_60fps.mp4` + 关键帧验收图。
-
----
-
-## 产物目录结构
-
-```text
-25d-tasks/20261210_002600/
-├── original_raw.jpg          # 原始图片备份
-├── original_clean.png        # 自动去边框后的底图
-├── prompts.md                # 中文分析 + 网页端/逐层英文提示词
-├── prompts.json              # 结构化分层配置
-├── scene_config.json         # 3D 摄像机、Z轴深度、微动与粒子参数
-├── layers/                   # L1.png .. LN.png（原生真透明 RGBA）
-├── qa/                       # 图层回叠校验图 + 视频4帧验收图
-└── output/
-    └── parallax_25d_60fps.mp4
-```
-
----
-
-## Author
-
-* X (Twitter): [@maobao_ai](https://x.com/maobao_ai)
-* License: [MIT](LICENSE)
+Adapted from [maobao-ai/banana3-25d-parallax](https://github.com/maobao-ai/banana3-25d-parallax). The original MIT license and project history are retained. The original Antigravity instructions remain in [README_en.md](README_en.md).
